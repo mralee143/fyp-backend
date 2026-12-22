@@ -719,6 +719,14 @@ def _detect_across_keys(video_bytes: bytes, mime_type: str) -> dict:
     raise last or LlmDetectionError("No Gemini key could answer.")
 
 
+def _generate_models() -> list[str]:
+    """The main model, then its fallbacks, without repeats."""
+    names = [settings.gemini_model] + re.split(
+        r"[,\s]+", settings.gemini_fallback_models or ""
+    )
+    return list(dict.fromkeys(name for name in names if name))
+
+
 def _detect_with_key(video_bytes: bytes, mime_type: str, api_key: str) -> dict:
     """One full analysis — upload and generate — against a single key."""
     file_uri = _upload_video(
@@ -740,10 +748,37 @@ def _detect_with_key(video_bytes: bytes, mime_type: str, api_key: str) -> dict:
         },
     }
 
-    url = GENERATE_URL.format(model=settings.gemini_model)
-    resp = _request_with_retry(
-        "POST", url, what="generate", json=payload, timeout=600.0, api_key=api_key
-    )
+    # The upload belongs to the key, not to a model, so an overloaded model can
+    # hand the same file to a sibling without sending the bytes again. This is
+    # what keeps a busy minute at Google from deciding who writes the report.
+    models = _generate_models()
+    model = models[0]
+    for position, model in enumerate(models):
+        resp = _request_with_retry(
+            "POST",
+            GENERATE_URL.format(model=model),
+            what=f"generate ({model})",
+            json=payload,
+            timeout=600.0,
+            api_key=api_key,
+        )
+        if resp.status_code == 200 or position == len(models) - 1:
+            break
+        # A spent daily quota is the key's problem; another model on the same
+        # key is not the way round it — the next key is.
+        if _is_spent(api_key):
+            break
+        # A fallback that Google has retired answers 404. That is a stale
+        # setting, not a verdict on the video, so it is stepped over.
+        retired = resp.status_code == 404 and position > 0
+        if resp.status_code not in _KEY_PORTABLE_STATUSES and not retired:
+            break
+        logger.warning(
+            "Gemini %s could not answer (HTTP %d); trying %s",
+            model,
+            resp.status_code,
+            models[position + 1],
+        )
 
     if resp.status_code != 200:
         # Name the cause when it is a quota. Otherwise the cascade logs a wall
@@ -782,7 +817,8 @@ def _detect_with_key(video_bytes: bytes, mime_type: str, api_key: str) -> dict:
         )
 
     return {
-        "model_id": settings.gemini_model,
+        # The model that actually answered, which may be a fallback.
+        "model_id": model,
         "violence_detected": flagged,
         "summary": str(result.get("summary", "")),
         "segments": segments,

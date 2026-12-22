@@ -22,6 +22,7 @@ import {
   type JobSegment,
   type JobSubscription,
 } from "@/lib/jobs";
+import { getScan } from "@/lib/detection";
 
 /**
  * Agent chat state, shared by the conversation list in the sidebar and the
@@ -498,6 +499,72 @@ export const useChatStore = create<ChatState>((set, get) => {
     ]);
   }
 
+  /**
+   * Rebuild a finished analysis card from the database.
+   *
+   * Frames come from the job when there is one (that is the set the card showed
+   * while it ran) and from the scan otherwise; incidents always come from the
+   * scan, which is the only place the explanation and the peak second live.
+   * Best effort throughout: a conversation with nothing stored just has no card.
+   */
+  async function restoreAnalysis(
+    id: number,
+    detail: ChatSessionDetail
+  ): Promise<void> {
+    const jobId = detail.job_id ?? null;
+    if (!jobId && !detail.last_scan_id) return;
+
+    const snapshot = jobId ? await getJob(jobId).catch(() => null) : null;
+    // A job that failed left nothing worth showing again.
+    if (snapshot && snapshot.status !== "SUCCEEDED") return;
+
+    const scanId = snapshot?.scan_id ?? detail.last_scan_id ?? null;
+    const scan = scanId ? await getScan(scanId).catch(() => null) : null;
+
+    const frames: JobFrame[] = snapshot?.frames?.length
+      ? snapshot.frames
+      : (scan?.images ?? []);
+    const segments: JobSegment[] = (scan?.result?.segments ?? []).map(
+      (segment, index) => ({
+        id: segment.id ?? index,
+        ordinal: segment.ordinal ?? index,
+        label: segment.label,
+        category: segment.category,
+        description: segment.description,
+        explanation: segment.explanation ?? null,
+        start_time: segment.start_time,
+        end_time: segment.end_time,
+        peak_second: segment.peak_second ?? null,
+        confidence: segment.confidence,
+        clip_url: segment.clip_url ?? null,
+        annotated_clip_url: segment.annotated_clip_url ?? null,
+      })
+    );
+    if (frames.length === 0 && segments.length === 0) return;
+
+    set((state) => {
+      // A new upload may have started a live run while this was loading; that
+      // card is the current one and must not be painted over.
+      if (state.lives[id] || subscriptions.has(id)) return {};
+      return {
+        lives: {
+          ...state.lives,
+          [id]: {
+            jobId: jobId ?? `scan-${scanId}`,
+            queued: true,
+            progress: 100,
+            stage: "completed",
+            message: "",
+            frames,
+            segments,
+            status: "done",
+            scanId,
+          },
+        },
+      };
+    });
+  }
+
   /** Forget everything held for one conversation, and close its stream. */
   function forgetSession(id: number): void {
     subscriptions.get(id)?.close();
@@ -527,7 +594,10 @@ export const useChatStore = create<ChatState>((set, get) => {
     panelOpen: true,
     panelWidth: DEFAULT_PANEL_WIDTH,
 
-    command: (cmd) => set({ playback: { ...cmd, nonce: ++commandNonce } }),
+    // A command is only worth issuing if the player it drives is on screen —
+    // a frame clicked in the transcript with the panel shut would do nothing.
+    command: (cmd) =>
+      set({ playback: { ...cmd, nonce: ++commandNonce }, panelOpen: true }),
     togglePanel: () => set((state) => ({ panelOpen: !state.panelOpen })),
     setPanelWidth: (px) => set({ panelWidth: clampPanelWidth(px) }),
     togglePanelWidth: () =>
@@ -581,6 +651,11 @@ export const useChatStore = create<ChatState>((set, get) => {
       ) {
         set({ panelOpen: true });
         void get().watchJob(id, detail.job_id, true);
+      } else if (!get().lives[id] && !subscriptions.has(id)) {
+        // The run is over, but its frames and incidents were only ever held in
+        // memory — a page load later the card was simply gone. Read them back
+        // from what the worker stored.
+        void restoreAnalysis(id, detail);
       }
     },
 

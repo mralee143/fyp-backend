@@ -48,6 +48,28 @@ function categoryFill(category: string): string {
   }
 }
 
+/** The muted pill for the same category, used where the label is spelled out. */
+export function categoryBadge(category: string): string {
+  switch (category) {
+    case "theft":
+      return "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400";
+    case "harassment":
+      return "border-purple-500/40 bg-purple-500/10 text-purple-600 dark:text-purple-400";
+    case "accident":
+      return "border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-400";
+    case "violence":
+      return "border-destructive/40 bg-destructive/10 text-destructive";
+    default:
+      return "border-zinc-500/40 bg-zinc-500/10 text-foreground";
+  }
+}
+
+/** An instant hit (an object detection) — a hairline, not a band. */
+export interface TimelineMark {
+  second: number;
+  label: string;
+}
+
 /** Evenly spaced marks that stay legible — six at most, on whole seconds. */
 function ticks(duration: number): number[] {
   const count = Math.min(6, Math.max(2, Math.round(duration / 10)));
@@ -58,6 +80,7 @@ function ticks(duration: number): number[] {
 export function IncidentTimeline({
   duration,
   incidents,
+  marks = [],
   currentTime = 0,
   selectedKey = null,
   onSelect,
@@ -65,6 +88,7 @@ export function IncidentTimeline({
 }: {
   duration: number;
   incidents: TimelineIncident[];
+  marks?: TimelineMark[];
   currentTime?: number;
   selectedKey?: number | null;
   onSelect?: (incident: TimelineIncident) => void;
@@ -163,6 +187,15 @@ export function IncidentTimeline({
             />
           )
         )}
+
+        {marks.map((mark, index) => (
+          <div
+            key={`mark-${mark.second}-${index}`}
+            aria-hidden
+            style={{ left: `${percent(mark.second)}%` }}
+            className="pointer-events-none absolute inset-y-0 w-px bg-foreground/50"
+          />
+        ))}
 
         {currentTime > 0 && (
           <div

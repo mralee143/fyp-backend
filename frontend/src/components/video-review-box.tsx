@@ -11,22 +11,27 @@ import {
   SkipForwardIcon,
 } from "lucide-react";
 
+import {
+  IncidentTimeline,
+  categoryBadge,
+  type TimelineIncident,
+} from "@/components/incident-timeline";
 import { mediaUrl } from "@/lib/detection";
 import type { PlaybackCommand } from "@/store/chat";
 
 /**
- * The review box: a player, its transport, and a chapter bar over the runtime.
+ * The review box: a player, its transport, and the incident timeline under it.
  *
  * This is the one place the review UI is built. The chat panel drives it with
  * the agent's `control_video_playback` commands; the scan results page renders
  * the very same box over a finished scan, so an incident reads the same way
  * wherever you opened it from.
  *
- * The bar works like YouTube's chapters: the whole runtime is cut into blocks
- * that tile it end to end, flagged spans take the incident colour and the clear
- * stretches between them stay grey. A 0.5s–0.8s incident in a 10s clip is
- * therefore a red sliver you can see and click, not a full-width band. Picking
- * one plays exactly that span and unfolds its clip and explanation underneath.
+ * The timeline is the one the scan report draws (`incident-timeline.tsx`): the
+ * whole runtime as a bar, each flagged span a band in its category's colour,
+ * and a red line on the exact second it reads on. Under it, every flagged
+ * section is listed with its time, how long it runs and what happens in it;
+ * picking one plays exactly that span and unfolds its clip.
  *
  * Key this component on the video URL so a new source remounts it. Without that
  * the element keeps the previous media and every chapter is placed against the
@@ -57,6 +62,8 @@ export interface ReviewIncident {
   key: string;
   start: number;
   end: number;
+  /** The one second the incident reads on — the red line inside its band. */
+  peak?: number | null;
   label: string;
   category: string;
   description?: string | null;
@@ -73,60 +80,20 @@ export interface ReviewTick {
   label: string;
 }
 
-/** A slice of the runtime: either a flagged span, or the clear gap before one. */
-interface Chapter {
-  start: number;
-  end: number;
-  incident: ReviewIncident | null;
+/** "0:17–0:25", dropping to tenths when the span is too short to read otherwise. */
+function fmtRange(start: number, end: number): string {
+  if (end - start < 1) {
+    return end > start ? `${fmtEdge(start)}–${fmtEdge(end)}` : fmtEdge(start);
+  }
+  return `${fmt(start)}–${fmt(end)}`;
 }
 
-/**
- * Every flagged span is red, whatever kind of incident it is — the bar answers
- * one question ("which seconds do I have to watch?") and a second colour axis
- * only blurs it. The category is named in the chapter list instead.
- */
-const INCIDENT_COLOR = "bg-destructive";
-
-/**
- * Cut the runtime into chapters. Flagged spans keep their own block; whatever
- * is left between them becomes a "clear" one, so the blocks always tile the
- * full bar. Overlapping spans are clipped to the one that started first.
- */
-export function buildChapters(
-  incidents: ReviewIncident[],
-  duration: number
-): Chapter[] {
-  if (duration <= 0) return [];
-
-  const sorted = [...incidents]
-    .map((i) => ({
-      ...i,
-      start: Math.max(0, Math.min(i.start, duration)),
-      end: Math.max(0, Math.min(i.end, duration)),
-    }))
-    .sort((a, b) => a.start - b.start);
-
-  const chapters: Chapter[] = [];
-  let cursor = 0;
-
-  for (const incident of sorted) {
-    const start = Math.max(incident.start, cursor);
-    // A zero-length span (one flagged frame) still deserves a visible block.
-    const end = Math.min(duration, Math.max(incident.end, start + 0.2));
-    if (start >= duration) break;
-    if (end <= cursor) continue;
-
-    if (start > cursor + 0.05) {
-      chapters.push({ start: cursor, end: start, incident: null });
-    }
-    chapters.push({ start, end, incident });
-    cursor = end;
-  }
-
-  if (cursor < duration - 0.05) {
-    chapters.push({ start: cursor, end: duration, incident: null });
-  }
-  return chapters;
+/** How long a span runs, in words: "0.3s", "8s", "1m 05s". */
+function fmtLength(seconds: number): string {
+  if (seconds < 10) return `${Math.round(seconds * 10) / 10}s`;
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const whole = Math.round(seconds);
+  return `${Math.floor(whole / 60)}m ${(whole % 60).toString().padStart(2, "0")}s`;
 }
 
 interface VideoReviewBoxProps {
@@ -200,9 +167,29 @@ export function VideoReviewBox({
   /** Which incident's clip and explanation are unfolded. */
   const [openKey, setOpenKey] = useState<string | null>(null);
 
-  const chapters = useMemo(
-    () => buildChapters(incidents, duration),
+  /** Set by a click on a band, so the track's own seek does not undo it. */
+  const bandClickRef = useRef(false);
+
+  // The player's duration is the runtime, unless it is short of what was
+  // flagged: some files report a few seconds at `loadedmetadata` and correct
+  // themselves later, and bands squeezed against that would all sit at 100%.
+  const runtime = useMemo(
+    () => incidents.reduce((longest, i) => Math.max(longest, i.end), duration),
     [incidents, duration]
+  );
+
+  const timelineIncidents = useMemo<TimelineIncident[]>(
+    () =>
+      incidents.map((incident, index) => ({
+        key: index,
+        start: incident.start,
+        end: incident.end,
+        peak: incident.peak,
+        label: incident.label,
+        category: incident.category,
+        confidence: incident.confidence ?? 0,
+      })),
+    [incidents]
   );
 
   const active = onCommand ? playback : localPlayback;
@@ -230,11 +217,19 @@ export function VideoReviewBox({
 
     if (action === "seek" || action === "play_segment") {
       video.currentTime = startTime ?? 0;
+      // The request usually comes from somewhere else on the page — a frame in
+      // the transcript, the agent — so bring the player to it. `nearest` is a
+      // no-op when the player is already in view.
+      video.scrollIntoView({ behavior: "smooth", block: "nearest" });
       stopAtRef.current = action === "play_segment" ? (endTime ?? null) : null;
     }
 
     void video.play().catch(() => {});
   }, [active]);
+
+  function readDuration(video: HTMLVideoElement) {
+    setDuration(isFinite(video.duration) ? video.duration : 0);
+  }
 
   function issue(cmd: Omit<PlaybackCommand, "nonce">) {
     if (onCommand) {
@@ -249,26 +244,29 @@ export function VideoReviewBox({
     if (!video) return;
     issue({
       action: "seek",
-      startTime: Math.max(0, Math.min(video.currentTime + delta, duration || 0)),
+      startTime: Math.max(0, Math.min(video.currentTime + delta, runtime || 0)),
     });
   }
 
-  /** Play one chapter and unfold what it contains. */
-  function openChapter(chapter: Chapter) {
+  /** Play one flagged section and unfold what it contains. */
+  function playIncident(incident: ReviewIncident) {
     issue({
       action: "play_segment",
-      startTime: chapter.start,
-      endTime: chapter.end,
-      reason: chapter.incident?.label,
+      startTime: incident.start,
+      // An instant hit has no span to play; give it a couple of seconds.
+      endTime:
+        incident.end - incident.start < 0.5 ? incident.start + 2 : incident.end,
+      reason: incident.label,
     });
-    setOpenKey(chapter.incident?.key ?? null);
+    setOpenKey(incident.key);
   }
 
-  const activeChapter = chapters.find(
-    (c) => currentTime >= c.start && currentTime < c.end
+  const playingIncident = incidents.find(
+    (i) => currentTime >= i.start && currentTime < Math.max(i.end, i.start + 0.2)
   );
   const openIncident =
-    incidents.find((i) => i.key === openKey) ?? activeChapter?.incident ?? null;
+    incidents.find((i) => i.key === openKey) ?? playingIncident ?? null;
+  const openIndex = openIncident ? incidents.indexOf(openIncident) : -1;
 
   const header = (
     <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
@@ -323,7 +321,10 @@ export function VideoReviewBox({
           controls
           preload="metadata"
           className="w-full rounded-xl border bg-black"
-          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+          onLoadedMetadata={(e) => readDuration(e.currentTarget)}
+          // The first figure is not always the last: a file whose header
+          // understates its length corrects itself once more has loaded.
+          onDurationChange={(e) => readDuration(e.currentTarget)}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onTimeUpdate={(e) => {
@@ -382,183 +383,151 @@ export function VideoReviewBox({
           </button>
 
           <span className="ms-auto font-mono text-xs text-muted-foreground">
-            {fmt(currentTime)} / {fmt(duration)}
+            {fmt(currentTime)} / {fmt(runtime)}
           </span>
         </div>
 
-        {/* Chapter bar — the whole runtime, incidents in colour */}
-        {duration > 0 && (
+        {/* The whole runtime as one bar — the same timeline the report draws */}
+        {runtime > 0 && (
           <div className="mt-4">
-            <div className="mb-1.5 flex items-center gap-2">
-              <p className="text-xs font-medium text-muted-foreground">
-                {incidents.length > 0
-                  ? `Chapters — ${incidents.length} incident${incidents.length > 1 ? "s" : ""}`
-                  : "Chapters"}
-              </p>
-            </div>
-
-            <div className="relative">
-              <div className="flex h-7 w-full gap-0.5 overflow-hidden rounded-md">
-                {chapters.length === 0 ? (
-                  <div className="h-full w-full bg-muted" />
-                ) : (
-                  chapters.map((chapter, i) => {
-                    const width = ((chapter.end - chapter.start) / duration) * 100;
-                    const played = Math.max(
-                      0,
-                      Math.min(
-                        1,
-                        (currentTime - chapter.start) / (chapter.end - chapter.start)
-                      )
-                    );
-                    const incident = chapter.incident;
-                    const range = `${fmtEdge(chapter.start)}–${fmtEdge(chapter.end)}`;
-                    return (
-                      <button
-                        key={`${chapter.start}-${i}`}
-                        type="button"
-                        onClick={() => openChapter(chapter)}
-                        title={incident ? `${incident.label} · ${range}` : `Clear · ${range}`}
-                        aria-label={
-                          incident
-                            ? `Play ${incident.label} from ${fmtEdge(chapter.start)}`
-                            : `Play the clear stretch from ${fmtEdge(chapter.start)}`
-                        }
-                        style={{ flexBasis: `${width}%` }}
-                        className={[
-                          // Basis is the chapter's share of the runtime. Shrink
-                          // stays on so the gaps come out of the blocks instead
-                          // of overflowing the bar, and min-width keeps a
-                          // sub-second incident clickable.
-                          "relative h-full min-w-[6px] grow-0 overflow-hidden transition-opacity",
-                          incident
-                            ? `${INCIDENT_COLOR} opacity-90 hover:opacity-100`
-                            : "bg-muted hover:bg-muted-foreground/20",
-                          chapter === activeChapter ? "ring-1 ring-inset ring-foreground/40" : "",
-                        ].join(" ")}
-                      >
-                        {/* How far playback has got through this chapter. */}
-                        <span
-                          className={`absolute inset-y-0 start-0 ${
-                            incident ? "bg-foreground/25" : "bg-foreground/10"
-                          }`}
-                          style={{ width: `${played * 100}%` }}
-                        />
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-
-              {/* Weapon hits are instants, so they sit on top as thin ticks. */}
-              {ticks.map((tick, i) => (
-                <span
-                  key={`tick-${tick.second}-${i}`}
-                  title={`${tick.label} @ ${fmtEdge(tick.second)}`}
-                  className="pointer-events-none absolute top-0 h-full w-0.5 bg-destructive"
-                  style={{ left: `${Math.min(100, (tick.second / duration) * 100)}%` }}
-                />
-              ))}
-
-              <span
-                className="pointer-events-none absolute top-0 z-10 h-full w-0.5 bg-foreground"
-                style={{ left: `${Math.min(100, (currentTime / duration) * 100)}%` }}
-              />
-            </div>
-
-            <div className="mt-1 flex justify-between text-xs text-muted-foreground">
-              <span>0:00</span>
-              <span>{fmt(duration)}</span>
-            </div>
+            <IncidentTimeline
+              duration={runtime}
+              currentTime={currentTime}
+              selectedKey={openIndex >= 0 ? openIndex : null}
+              incidents={timelineIncidents}
+              marks={ticks}
+              onSelect={(picked) => {
+                const incident = incidents[picked.key];
+                if (!incident) return;
+                // The timeline follows a band click with a plain seek to the
+                // same second, which would cancel the bounded play.
+                bandClickRef.current = true;
+                playIncident(incident);
+              }}
+              onSeek={(second) => {
+                if (bandClickRef.current) {
+                  bandClickRef.current = false;
+                  return;
+                }
+                issue({ action: "seek", startTime: second });
+              }}
+            />
 
             {incidents.length === 0 && emptyNote && (
               <p className="mt-2 text-xs text-muted-foreground">{emptyNote}</p>
             )}
 
-            {/* The chapter list, the way a description box lists chapters */}
+            {/* Every flagged section: when, for how long, and what happens */}
             {incidents.length > 0 && (
-              <ul className="mt-3 space-y-1">
-                {chapters.map((chapter, i) => {
-                  const incident = chapter.incident;
-                  const isActive = chapter === activeChapter;
-                  return (
-                    <li key={`row-${chapter.start}-${i}`}>
-                      <button
-                        type="button"
-                        onClick={() => openChapter(chapter)}
-                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-xs transition-colors hover:bg-muted ${
-                          isActive ? "bg-muted" : ""
+              <>
+                <p className="mt-3 text-xs text-muted-foreground">
+                  Click a marked section to jump there. The red line is the
+                  exact moment.
+                </p>
+
+                <h3 className="mt-4 text-sm font-semibold">
+                  Flagged sections ({incidents.length})
+                </h3>
+
+                <ul className="mt-2 space-y-2">
+                  {incidents.map((incident) => {
+                    const isOpen = incident.key === openIncident?.key;
+                    const length = incident.end - incident.start;
+                    return (
+                      <li
+                        key={incident.key}
+                        className={`rounded-xl border p-3 transition-colors ${
+                          isOpen ? "border-foreground" : ""
                         }`}
                       >
-                        <span
-                          className={`size-2 shrink-0 rounded-full ${
-                            incident ? INCIDENT_COLOR : "bg-muted-foreground/40"
-                          }`}
-                        />
-                        <span className="shrink-0 font-mono text-muted-foreground">
-                          {fmtEdge(chapter.start)}–{fmtEdge(chapter.end)}
-                        </span>
-                        <span
-                          className={`truncate ${incident ? "font-medium" : "text-muted-foreground"}`}
+                        <button
+                          type="button"
+                          onClick={() => playIncident(incident)}
+                          title="Play this section"
+                          className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 text-start"
                         >
-                          {incident ? incident.label : "Clear"}
-                        </span>
-                        {incident && (
-                          <span className="shrink-0 text-muted-foreground">
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {fmtRange(incident.start, incident.end)}
+                            {length > 0 && ` · ${fmtLength(length)}`}
+                          </span>
+                          <span className="text-sm font-medium">{incident.label}</span>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[11px] ${categoryBadge(
+                              incident.category
+                            )}`}
+                          >
                             {incident.category}
                           </span>
-                        )}
-                        {incident?.confidence !== undefined && (
-                          <span className="ms-auto shrink-0 text-muted-foreground">
-                            {Math.round(incident.confidence * 100)}%
-                          </span>
-                        )}
-                      </button>
-
-                      {/* The clip itself, and what happens in it */}
-                      {incident && incident.key === openIncident?.key && (
-                        <div className="mb-2 ms-4 space-y-2 border-s ps-3">
-                          {incident.clipUrl ? (
-                            <video
-                              src={mediaUrl(incident.clipUrl)}
-                              controls
-                              preload="metadata"
-                              className="w-full rounded-lg border bg-black"
-                            />
-                          ) : incident.frameUrl ? (
-                            /* eslint-disable-next-line @next/next/no-img-element --
-                               stills are written at request time under /media,
-                               so there is nothing to prebuild. */
-                            <img
-                              src={mediaUrl(incident.frameUrl)}
-                              alt={`${incident.label} at ${fmtEdge(incident.start)}`}
-                              loading="lazy"
-                              className="w-full rounded-lg border"
-                            />
-                          ) : null}
-
-                          <p className="text-xs text-muted-foreground">
-                            {incident.explanation ||
-                              incident.description ||
-                              `${incident.label} (${incident.category}) runs from ${fmtEdge(incident.start)} to ${fmtEdge(incident.end)}.`}
-                          </p>
-
-                          {onExplain && (
-                            <button
-                              type="button"
-                              onClick={() => onExplain(incident)}
-                              disabled={explainDisabled}
-                              className="rounded-lg border px-2 py-1 text-xs transition-colors hover:bg-muted disabled:opacity-50"
-                            >
-                              {explainLabel}
-                            </button>
+                          {incident.confidence !== undefined && (
+                            <span className="ms-auto text-xs text-muted-foreground">
+                              {Math.round(incident.confidence * 100)}%
+                            </span>
                           )}
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+                        </button>
+
+                        {/* What happens in it — always on show, not behind a click */}
+                        <p className="mt-1.5 text-xs text-muted-foreground">
+                          {/* The description is the detector's own account of
+                              the scene (who did what, what hit what); the
+                              explanation is a one-line gloss built from object
+                              counts. The account leads, or it is never read. */}
+                          {incident.description ||
+                            incident.explanation ||
+                            `${incident.label} (${incident.category}) runs from ${fmtEdge(incident.start)} to ${fmtEdge(incident.end)}.`}
+                          {incident.description &&
+                            incident.explanation &&
+                            incident.explanation !== incident.description && (
+                              <span className="mt-0.5 block">
+                                Involved: {incident.explanation}
+                              </span>
+                            )}
+                          {incident.peak != null && (
+                            <span className="text-red-600">
+                              {" "}
+                              Clearest at {fmt(incident.peak)}.
+                            </span>
+                          )}
+                        </p>
+
+                        {/* The clip itself, once the section is picked */}
+                        {isOpen && (
+                          <div className="mt-2 space-y-2">
+                            {incident.clipUrl ? (
+                              <video
+                                src={mediaUrl(incident.clipUrl)}
+                                controls
+                                preload="metadata"
+                                className="w-full rounded-lg border bg-black"
+                              />
+                            ) : incident.frameUrl ? (
+                              /* eslint-disable-next-line @next/next/no-img-element --
+                                 stills are written at request time under /media,
+                                 so there is nothing to prebuild. */
+                              <img
+                                src={mediaUrl(incident.frameUrl)}
+                                alt={`${incident.label} at ${fmtEdge(incident.start)}`}
+                                loading="lazy"
+                                className="w-full rounded-lg border"
+                              />
+                            ) : null}
+
+                            {onExplain && (
+                              <button
+                                type="button"
+                                onClick={() => onExplain(incident)}
+                                disabled={explainDisabled}
+                                className="rounded-lg border px-2 py-1 text-xs transition-colors hover:bg-muted disabled:opacity-50"
+                              >
+                                {explainLabel}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
             )}
           </div>
         )}
