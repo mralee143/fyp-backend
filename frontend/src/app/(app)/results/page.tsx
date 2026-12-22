@@ -51,6 +51,7 @@ export default function ResultsPage() {
       key: `segment-${i}-${s.start_time}`,
       start: s.start_time,
       end: s.end_time,
+      peak: s.peak_second,
       label: s.label,
       category: s.category || "violence",
       description: s.description,

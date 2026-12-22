@@ -34,6 +34,8 @@ function catClasses(category: string): string {
 }
 
 interface Moment {
+  /** Database id, on stored incidents — what a frame's `segment_id` points at. */
+  id?: number;
   start: number;
   end: number;
   /** The one second the incident reads on, when the scan recorded it. */
@@ -56,6 +58,8 @@ export default function ReportPage() {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const chatRef = useRef<HTMLDivElement>(null);
+  /** Counts "ask the assistant" clicks, so each one is a distinct request. */
+  const clickRef = useRef(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [playerDuration, setPlayerDuration] = useState(0);
   const [selected, setSelected] = useState<number | null>(null);
@@ -101,12 +105,17 @@ export default function ReportPage() {
 
   const moments: Moment[] = segments.length
     ? segments.map((s) => ({
+        id: s.id,
         start: s.start_time,
         end: s.end_time,
         peak: s.peak_second,
         label: s.label,
         category: s.category || "violence",
-        text: s.explanation || s.description,
+        // The detector's own account of the scene leads; the one-line gloss
+        // built from object counts follows it rather than replacing it.
+        text: [s.description, s.explanation]
+          .filter((part, index, all) => part && all.indexOf(part) === index)
+          .join(" — "),
         confidence: s.confidence,
         clipUrl: mediaUrl(s.clip_url),
         ordinal: s.ordinal,
@@ -134,6 +143,25 @@ export default function ReportPage() {
     if (ordinal !== undefined) setSelected(ordinal);
   }
 
+  /**
+   * A frame was clicked: show that moment in the video itself.
+   *
+   * A red frame is an incident's still, so it starts the incident from its
+   * beginning rather than landing mid-way; any other frame goes to its own
+   * second. Either way the player is brought into view and set running —
+   * the frames sit a screen below it, where a silent seek would go unseen.
+   */
+  function showFrame(second: number, segmentId: number | null) {
+    const moment =
+      segmentId === null
+        ? undefined
+        : (moments.find((m) => m.id === segmentId) ??
+          moments.find((m) => second >= m.start && second <= m.end));
+    goTo(moment ? moment.start : second, moment?.ordinal);
+    videoRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    void videoRef.current?.play().catch(() => {});
+  }
+
   /** Hand one incident to the agent and scroll the conversation into view. */
   function askAbout(moment: Moment) {
     if (moment.ordinal === undefined) return;
@@ -146,7 +174,7 @@ export default function ReportPage() {
       clipUrl: moment.clipUrl,
       // Re-clicking the same incident must re-run, so the request is keyed by
       // click rather than by which incident it is.
-      token: Date.now(),
+      token: (clickRef.current += 1),
     });
     chatRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
@@ -315,8 +343,30 @@ export default function ReportPage() {
               {frames.map((frame) => (
                 <figure
                   key={frame.id}
+                  role={videoUrl ? "button" : undefined}
+                  tabIndex={videoUrl ? 0 : undefined}
+                  title={
+                    videoUrl
+                      ? frame.segment_id
+                        ? "Play this incident in the video"
+                        : `Jump to ${fmtTime(frame.captured_at_seconds ?? 0)} in the video`
+                      : undefined
+                  }
+                  onClick={() =>
+                    videoUrl &&
+                    showFrame(frame.captured_at_seconds ?? 0, frame.segment_id)
+                  }
+                  onKeyDown={(e) => {
+                    if (!videoUrl || (e.key !== "Enter" && e.key !== " ")) return;
+                    e.preventDefault();
+                    showFrame(frame.captured_at_seconds ?? 0, frame.segment_id);
+                  }}
                   className={`overflow-hidden rounded-lg border bg-muted/30 ${
-                    frame.segment_id ? "ring-2 ring-destructive/40" : ""
+                    videoUrl ? "cursor-pointer transition-opacity hover:opacity-90" : ""
+                  } ${
+                    frame.segment_id
+                      ? "border-destructive ring-2 ring-destructive/60"
+                      : ""
                   }`}
                 >
                   {frame.url && (

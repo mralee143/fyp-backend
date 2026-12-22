@@ -102,6 +102,17 @@ class Settings(BaseSettings):
         default="gemini-flash-latest",
         description="Gemini model id used for video analysis",
     )
+    gemini_fallback_models: str = Field(
+        # Overload is per model: `gemini-flash-latest` can answer 503 for a
+        # minute while its siblings are idle. Without somewhere else to go the
+        # video drops to the local classifiers, which can only say "violence
+        # detected" — no category, no account of what hit what.
+        default="gemini-flash-lite-latest,gemini-3.7-flash",
+        description=(
+            "Comma-separated Gemini models tried, in order, when the main one "
+            "is overloaded or rate-limited. Empty disables the fallback"
+        ),
+    )
 
     @property
     def llm_enabled(self) -> bool:

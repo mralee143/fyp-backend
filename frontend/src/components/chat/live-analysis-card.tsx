@@ -83,19 +83,47 @@ export function LiveAnalysisCard() {
               Frames ({live.frames.length})
             </p>
             <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
-              {live.frames.map((frame) => (
+              {live.frames.map((frame) => {
+                const second = frame.captured_at_seconds ?? 0;
+                // A red frame is an incident's still. It may arrive tagged with
+                // its incident; when it does not, the span it falls in says so.
+                const incident =
+                  live.segments.find((s) => s.id === frame.segment_id) ??
+                  (frame.segment_id
+                    ? live.segments.find(
+                        (s) => second >= s.start_time && second <= s.end_time
+                      )
+                    : undefined);
+                const flagged = Boolean(frame.segment_id);
+                return (
                 <button
                   key={frame.id}
                   type="button"
                   onClick={() =>
-                    command({
-                      action: "seek",
-                      startTime: frame.captured_at_seconds ?? 0,
-                    })
+                    incident
+                      ? // Play the incident itself, not just the one still.
+                        command({
+                          action: "play_segment",
+                          startTime: incident.start_time,
+                          endTime: Math.max(
+                            incident.end_time,
+                            incident.start_time + 2
+                          ),
+                          reason: `${incident.label} — ${formatTime(
+                            incident.start_time
+                          )}–${formatTime(incident.end_time)}`,
+                        })
+                      : command({ action: "seek", startTime: second })
                   }
-                  title={`Jump to ${formatTime(frame.captured_at_seconds)}`}
+                  title={
+                    incident
+                      ? `Play ${incident.label} (${formatTime(
+                          incident.start_time
+                        )}–${formatTime(incident.end_time)})`
+                      : `Jump to ${formatTime(frame.captured_at_seconds)}`
+                  }
                   className={`overflow-hidden rounded-lg border bg-muted/50 text-start transition-opacity hover:opacity-90 ${
-                    frame.segment_id ? "ring-2 ring-destructive/40" : ""
+                    flagged ? "border-destructive ring-2 ring-destructive/60" : ""
                   }`}
                 >
                   {frame.url && (
@@ -112,11 +140,17 @@ export function LiveAnalysisCard() {
                       className="aspect-video w-full object-cover"
                     />
                   )}
-                  <span className="block px-1.5 py-1 font-mono text-[11px] text-muted-foreground">
+                  <span
+                    className={`block truncate px-1.5 py-1 font-mono text-[11px] ${
+                      flagged ? "text-destructive" : "text-muted-foreground"
+                    }`}
+                  >
                     {formatTime(frame.captured_at_seconds)}
+                    {incident && ` · ${incident.label}`}
                   </span>
                 </button>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

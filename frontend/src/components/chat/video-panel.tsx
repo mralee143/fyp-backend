@@ -47,6 +47,7 @@ function fromMessages(
             start_time: number;
             end_time: number;
             confidence?: number;
+            peak_second?: number | null;
             clip_url?: string | null;
             frame_url?: string | null;
           }[];
@@ -58,6 +59,7 @@ function fromMessages(
         key: `${s.start_time}-${s.end_time}-${s.label}`,
         start: s.start_time,
         end: s.end_time,
+        peak: s.peak_second,
         label: s.label,
         category: s.category || "violence",
         description: s.description,
@@ -116,6 +118,7 @@ export function VideoPanel() {
         key: `live-${s.id}`,
         start: s.start_time,
         end: s.end_time,
+        peak: s.peak_second,
         label: s.label,
         category: s.category || "violence",
         description: s.description,
